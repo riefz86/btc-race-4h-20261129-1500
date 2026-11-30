@@ -30,6 +30,11 @@
 // up bar of 3 bps or more, sell when the tape stalls or after 3
 // bars), $100 slice flips out of the core while it is held, and a
 // forced flip every bar from bar 205 until 24 fills are banked.
+// Two risk guards keep the race mode from churning: after a core
+// stop-out the core may not re-open for 20 bars, and pacer buys are
+// vetoed in a clear downtrend (close under EMA60 with 60-bar return
+// at or below -60 bps); forced late flips are exempt from the veto
+// so the fill target is still met.
 // One $100 round trip costs about 15 bps (~$0.15), so the pacer
 // bleeds roughly $1.50-2.00 over a whole window while the core
 // keeps the upside. Backtests on the dev window's six 240-bar
@@ -65,6 +70,8 @@ const PACER_MAX_HOLD = 3; // bars before a pacer flip gives up
 const SLICE_FROM_BAR = 100; // slice flips out of the core start here
 const LATE_FROM_BAR = 205; // forced flips start here
 const TARGET_FILLS = 24; // fills to bank on the race window
+const CORE_REENTRY_COOLDOWN = 20; // bars after a stop-out before the core may re-open
+const DOWNTREND_VETO_BPS = -60; // 60-bar return this bad vetoes pacer buys
 
 // --- Running state ---
 let mode: 'dev' | 'race' | null = null;
@@ -78,6 +85,7 @@ let coreOpen = false; // the race core position is live
 let corePeak = 0; // highest close since the core opened
 let paceOpenAt: number | null = null; // bar the pacer flip opened
 let slicePending = false; // a core slice was sold, rebuy it next bar
+let coreStopBar: number | null = null; // bar the core last stopped out
 
 function noteClose(c: bigint): void {
   const v = Number(c);
@@ -145,6 +153,7 @@ await runBars({
       if (p > corePeak) corePeak = p;
       if (p <= corePeak * (1 - TRAIL_BPS / 10_000)) {
         coreOpen = false;
+        coreStopBar = t; // remember the stop-out: no instant re-entry
         return [sell(pos.qty)];
       }
       if (slicePending) {
@@ -174,10 +183,28 @@ await runBars({
       return [];
     }
 
-    // Flat: open the core on a real uptrend.
-    if (t >= TREND_SPAN && ema60 !== null) {
-      const retBps = ((Number(close) - closes[closes.length - 1 - TREND_SPAN]) / closes[closes.length - 1 - TREND_SPAN]) * 10_000;
-      if (Number(close) > ema60 && retBps >= ENTRY_RET_BPS) {
+    // Flat: trend quality, shared by the core entry and the pacer veto.
+    // A clear downtrend (close under the 60-bar average and 60-bar
+    // return at or below -60 bps) means pacer buys are catching a
+    // falling knife, so they are skipped; forced late flips are exempt
+    // because the fill target still has to be met.
+    let trendRetBps: number | null = null;
+    if (ema60 !== null && closes.length > TREND_SPAN) {
+      trendRetBps =
+        ((Number(close) - closes[closes.length - 1 - TREND_SPAN]) /
+          closes[closes.length - 1 - TREND_SPAN]) *
+        10_000;
+    }
+    const inDowntrend =
+      trendRetBps !== null && Number(close) < ema60 && trendRetBps <= DOWNTREND_VETO_BPS;
+
+    // Flat: open the core on a real uptrend, but not right after a
+    // stop-out — a whipsaw tape can re-trigger the same entry bar
+    // after bar; the cooldown forces the trend to re-prove itself.
+    if (t >= TREND_SPAN && ema60 !== null && trendRetBps !== null) {
+      const retBps = trendRetBps;
+      const cooledDown = coreStopBar === null || t - coreStopBar >= CORE_REENTRY_COOLDOWN;
+      if (Number(close) > ema60 && retBps >= ENTRY_RET_BPS && cooledDown) {
         const size = (state.cash * CORE_FRAC_NUM) / CORE_FRAC_DEN;
         if (size >= MIN_NOTIONAL) {
           coreOpen = true;
@@ -192,7 +219,7 @@ await runBars({
         paceOpenAt = t;
         return [buy(PACER_USD < state.cash ? PACER_USD : state.cash)];
       }
-      if (t >= 30 && closes.length >= 2) {
+      if (t >= 30 && closes.length >= 2 && !inDowntrend) {
         const prev = closes[closes.length - 2];
         if (Number(close) >= prev * (1 + PACER_UP_BPS / 10_000)) {
           paceOpenAt = t;
